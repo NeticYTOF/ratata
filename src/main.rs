@@ -228,6 +228,8 @@ async fn run() -> Result<()> {
         let mut used_paths: HashSet<PathBuf> = HashSet::new();
         let mut next_id = 0usize;
         for url in urls.iter() {
+            let mut sources: Vec<(Media, Option<AudioMeta>)> = Vec::new();
+            let mut song_search = false;
             let parsed = match Url::parse(url) {
                 Ok(parsed)
                     if matches!(parsed.scheme(), "http" | "https")
@@ -236,17 +238,70 @@ async fn run() -> Result<()> {
                     parsed
                 }
                 _ => {
-                    jobs.push(invalid_job(
-                        next_id,
-                        url,
-                        "That does not look like a link. Try: paste a full URL starting with https://",
-                    ));
-                    next_id += 1;
-                    continue;
+                    println!("  · Searching for \"{url}\"…");
+                    let _ = io::stdout().flush();
+                    let track = match tokio::time::timeout(
+                        std::time::Duration::from_secs(20),
+                        extract::music::search_track_by_name(url, &client),
+                    )
+                    .await
+                    {
+                        Ok(Ok(track)) => track,
+                        Ok(Err(error)) => {
+                            jobs.push(invalid_job(next_id, url, &friendly_short_reason(&error)));
+                            next_id += 1;
+                            continue;
+                        }
+                        Err(_) => {
+                            jobs.push(invalid_job(next_id, url, "Search timed out. Try again."));
+                            next_id += 1;
+                            continue;
+                        }
+                    };
+                    println!(
+                        "  · {} - {} → matched on YouTube Music (audio)",
+                        track.artist, track.title
+                    );
+                    let _ = io::stdout().flush();
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        extract::music::match_on_youtube(&track, &client),
+                    )
+                    .await
+                    {
+                        Ok(Ok(media)) => {
+                            let meta = AudioMeta {
+                                title: track.title.clone(),
+                                artist: track.artist.clone(),
+                                album: track.album.clone(),
+                                year: track.year,
+                                track: track.track,
+                                artwork: track.artwork.clone(),
+                            };
+                            sources.push((media, Some(meta)));
+                            song_search = true;
+                            Url::parse("https://song-search.invalid/").unwrap()
+                        }
+                        Ok(Err(error)) => {
+                            jobs.push(invalid_job(next_id, url, &friendly_short_reason(&error)));
+                            next_id += 1;
+                            continue;
+                        }
+                        Err(_) => {
+                            jobs.push(invalid_job(
+                                next_id,
+                                url,
+                                "Matching this track on YouTube Music timed out.",
+                            ));
+                            next_id += 1;
+                            continue;
+                        }
+                    }
                 }
             };
-            let mut sources: Vec<(Media, Option<AudioMeta>)> = Vec::new();
-            if extract::youtube::is_playlist(&parsed) {
+            if song_search {
+                // Song search already produced the source above.
+            } else if extract::youtube::is_playlist(&parsed) {
                 println!("  · Reading playlist…");
                 let _ = io::stdout().flush();
                 match extract::youtube::playlist_video_ids(&parsed, &client, &config).await {
@@ -272,7 +327,9 @@ async fn run() -> Result<()> {
                         next_id += 1;
                     }
                 }
-            } else if extract::music::is_spotify(&parsed) || extract::music::is_apple_music(&parsed)
+            } else if extract::music::is_spotify(&parsed)
+                || extract::music::is_apple_music(&parsed)
+                || extract::music::is_deezer(&parsed)
             {
                 println!("  · Reading track metadata…");
                 let _ = io::stdout().flush();
@@ -321,8 +378,10 @@ async fn run() -> Result<()> {
                     print_media(&media);
                     continue;
                 }
-                let prefer_audio =
-                    mp3_mode || cli.audio_only || extract::music::is_youtube_music(&parsed);
+                let prefer_audio = mp3_mode
+                    || cli.audio_only
+                    || song_search
+                    || extract::music::is_youtube_music(&parsed);
                 let choices: Vec<(MediaFormat, Option<String>)> = if cli.all_formats {
                     media
                         .formats
@@ -512,7 +571,10 @@ fn choose_format(media: &Media, requested: Option<&str>, audio_only: bool) -> Re
         media.best_audio().or_else(|| media.best_video())
     } else {
         match requested {
-            None | Some("best") => media.best_video().or_else(|| media.best_image()),
+            None | Some("best") => media
+                .best_video()
+                .or_else(|| media.best_audio())
+                .or_else(|| media.best_image()),
             Some("worst") => media
                 .formats
                 .iter()

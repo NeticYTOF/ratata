@@ -1,3 +1,4 @@
+
 use crate::config::Config;
 use crate::error::RatataError;
 use anyhow::{Context, Result};
@@ -32,7 +33,7 @@ pub fn build_client(config: &Config) -> Result<Client> {
             jar.add_cookie_str(&format!("{name}={value}"), &url);
         }
     }
-    builder = builder.cookie_provider(jar);
+    builder = builder.cookie_provider(jar).cookie_store(true);
     Ok(builder.build()?)
 }
 

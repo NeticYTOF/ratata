@@ -26,9 +26,15 @@ pub async fn concat_parts(parts: &[PathBuf], destination: &Path) -> Result<u64> 
 }
 
 pub fn ffmpeg_available(configured: Option<&str>) -> Option<PathBuf> {
+    let beside_exe: Vec<PathBuf> = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()))
+        .map(|dir| vec![dir.join("ffmpeg.exe"), dir.join("ffmpeg")])
+        .unwrap_or_default();
     let mut candidates = configured
         .map(PathBuf::from)
         .into_iter()
+        .chain(beside_exe)
         .chain([PathBuf::from("ffmpeg")]);
     candidates.find(|candidate| {
         Command::new(candidate)

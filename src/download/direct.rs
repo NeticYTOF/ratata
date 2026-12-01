@@ -1,3 +1,4 @@
+
 use super::progress::ProgressTracker;
 use super::state::{DownloadState, SegmentState};
 use super::{DownloadManager, human_bytes};
@@ -25,17 +26,29 @@ pub async fn download(
     job: &DownloadJob,
     tracker: &ProgressTracker,
 ) -> Result<PathBuf> {
-    let probe = probe(manager, job).await?;
+    // googlevideo throttles or refuses plain and parallel transfers; a single
+    // bounded-range GET is the reliable pattern. Probe with a 1-byte range and
+    // force one segment so the request stays bounded end to end.
+    let gvideo = job.format.url.contains("googlevideo.com");
+    let probe = if gvideo {
+        probe_bounded(manager, job).await?
+    } else {
+        probe(manager, job).await?
+    };
     if !probe.ranges || probe.total.is_none() || probe.total == Some(0) {
         return stream_single(manager, job, tracker, probe.total).await;
     }
     let total = probe.total.unwrap();
     let segment_bytes = target_segment_bytes(manager, total, job);
-    let count = manager
-        .config
-        .segments
-        .min(total.div_ceil(segment_bytes).max(1) as usize)
-        .clamp(1, 64);
+    let count = if gvideo {
+        1
+    } else {
+        manager
+            .config
+            .segments
+            .min(total.div_ceil(segment_bytes).max(1) as usize)
+            .clamp(1, 64)
+    };
     let chunk = total.div_ceil(count as u64);
     let segments: Vec<SegmentState> = (0..count)
         .map(|index| {
@@ -156,6 +169,37 @@ fn target_segment_bytes(manager: &DownloadManager, total: u64, job: &DownloadJob
     size.max(manager.config.min_segment_size)
         .max(1)
         .min(total.max(1))
+}
+
+/// 1-byte range probe for hosts that reject HEAD: total length comes from
+/// Content-Range.
+async fn probe_bounded(manager: &DownloadManager, job: &DownloadJob) -> Result<Probe> {
+    let headers = headers_map(&job.format.headers)?;
+    let timeout = std::time::Duration::from_secs(manager.config.timeout_secs.max(1));
+    let response = tokio::time::timeout(
+        timeout,
+        manager
+            .client
+            .get(&job.format.url)
+            .headers(headers)
+            .header(RANGE, "bytes=0-0")
+            .send(),
+    )
+    .await??;
+    if !response.status().is_success() {
+        bail!("range probe returned {}", response.status());
+    }
+    let total = response
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit('/').next())
+        .and_then(|v| v.parse().ok());
+    Ok(Probe {
+        total,
+        etag: None,
+        ranges: total.is_some(),
+    })
 }
 
 async fn probe(manager: &DownloadManager, job: &DownloadJob) -> Result<Probe> {

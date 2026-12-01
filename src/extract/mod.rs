@@ -1,3 +1,4 @@
+pub mod bandcamp;
 pub mod bilibili;
 pub mod dailymotion;
 pub mod facebook;
@@ -60,6 +61,9 @@ pub async fn extract(url: &str, client: &Client, config: &Config) -> Result<Medi
     }
     if host == "soundcloud.com" || host.ends_with(".soundcloud.com") {
         return soundcloud::extract(&parsed, client).await;
+    }
+    if host.ends_with("bandcamp.com") {
+        return bandcamp::extract(&parsed, client).await;
     }
     if host == "imgur.com" || host.ends_with(".imgur.com") {
         return galleries::imgur(&parsed, client).await;

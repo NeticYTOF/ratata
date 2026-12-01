@@ -1,6 +1,6 @@
 [package]
 name = "ratata"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Fast, beautiful terminal downloader for social media video, images and assets"
 license = "MIT"

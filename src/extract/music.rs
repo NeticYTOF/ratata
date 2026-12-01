@@ -36,6 +36,13 @@ pub fn is_apple_music(url: &Url) -> bool {
     url.host_str() == Some("music.apple.com") || url.host_str() == Some("itunes.apple.com")
 }
 
+pub fn is_deezer(url: &Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some("deezer.com") | Some("www.deezer.com")
+    ) && url.path().contains("/track/")
+}
+
 pub fn is_youtube_music(url: &Url) -> bool {
     url.host_str() == Some("music.youtube.com")
 }
@@ -94,6 +101,8 @@ pub async fn metadata(url: &Url, client: &Client) -> Result<Vec<TrackMetadata>> 
         spotify_metadata(url, client).await
     } else if is_apple_music(url) {
         apple_metadata(url, client).await
+    } else if is_deezer(url) {
+        deezer_metadata(url, client).await
     } else {
         Err(RatataError::UnsupportedUrl(url.to_string()).into())
     }
@@ -304,7 +313,11 @@ fn parse_spotify_collection(value: &Value, source: &str) -> Vec<TrackMetadata> {
                     let duration = track["duration_ms"].as_u64().map(|ms| ms as f64 / 1000.0);
                     let artwork = track["album"]["images"]
                         .as_array()
-                        .and_then(|images| images.first())
+                        .and_then(|images| {
+                            images
+                                .iter()
+                                .max_by_key(|image| image["width"].as_u64().unwrap_or(0))
+                        })
                         .and_then(|image| image["url"].as_str())
                         .map(str::to_owned);
                     push_unique(
@@ -361,9 +374,13 @@ fn parse_apple_collection(value: &Value, source: &str) -> Vec<TrackMetadata> {
                         .map(|ms| ms as f64 / 1000.0);
                     let artwork = map
                         .get("artworkUrl100")
-                        .or_else(|| map.get("image"))
                         .and_then(Value::as_str)
-                        .map(str::to_owned);
+                        .map(|value| value.replace("100x100bb", "1400x1400bb"))
+                        .or_else(|| {
+                            map.get("image")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        });
                     push_unique(
                         tracks,
                         TrackMetadata {
@@ -482,6 +499,36 @@ pub async fn soundcloud_fallback_metadata(url: &Url, client: &Client) -> Result<
     })
 }
 
+async fn deezer_metadata(url: &Url, client: &Client) -> Result<Vec<TrackMetadata>> {
+    let id = url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back().map(str::to_owned))
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        .ok_or_else(|| RatataError::UnsupportedUrl(url.to_string()))?;
+    let api = format!("https://api.deezer.com/track/{id}");
+    let json: Value = get_json(client, &api, &browser_headers("https://www.deezer.com/")).await?;
+    let title = json["title"].as_str().unwrap_or("").to_owned();
+    let artist = json["artist"]["name"].as_str().unwrap_or("").to_owned();
+    if title.is_empty() || artist.is_empty() {
+        return Err(RatataError::Extraction("Deezer track not found".into()).into());
+    }
+    Ok(vec![TrackMetadata {
+        title,
+        artist,
+        album: json["album"]["title"].as_str().unwrap_or("").to_owned(),
+        year: json["release_date"]
+            .as_str()
+            .and_then(|value| value.get(0..4))
+            .and_then(|value| value.parse().ok()),
+        track: json["track_position"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok()),
+        duration: json["duration"].as_f64(),
+        artwork: json["album"]["cover_xl"].as_str().map(str::to_owned),
+        source: "Deezer".into(),
+    }])
+}
+
 pub fn parse_apple_lookup(json: &Value) -> Vec<TrackMetadata> {
     json["results"]
         .as_array()
@@ -512,12 +559,25 @@ pub fn parse_apple_lookup(json: &Value) -> Vec<TrackMetadata> {
                         .map(|ms| ms as f64 / 1000.0),
                     artwork: item["artworkUrl100"]
                         .as_str()
-                        .map(|value| value.replace("100x100bb", "600x600bb")),
+                        .map(|value| value.replace("100x100bb", "1400x1400bb")),
                     source: "Apple Music".into(),
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+pub async fn search_track_by_name(query: &str, client: &Client) -> Result<TrackMetadata> {
+    let url = format!(
+        "https://itunes.apple.com/search?term={}&media=music&entity=song&limit=10",
+        percent_encoding::utf8_percent_encode(query, percent_encoding::NON_ALPHANUMERIC)
+    );
+    let json: Value = get_json(client, &url, &browser_headers("https://music.apple.com/")).await?;
+    let mut tracks = parse_apple_lookup(&json);
+    if tracks.is_empty() {
+        return Err(RatataError::Extraction(format!("no song found for \"{query}\"")).into());
+    }
+    Ok(tracks.remove(0))
 }
 
 pub fn split_title_artist(title: &str, author: &str) -> (String, String) {
@@ -550,6 +610,19 @@ pub fn match_score(track: &TrackMetadata, candidate: &Candidate) -> f64 {
     let lower = candidate.title.to_ascii_lowercase();
     if lower.contains("official audio") || lower.contains("topic") || lower.contains("vevo") {
         score += 15.0;
+    }
+    if lower.contains("official video") || lower.contains("official music video") {
+        score += 8.0;
+    }
+    if lower.contains("lyric") {
+        score -= 10.0;
+    }
+    if lower.contains("reupload")
+        || lower.contains("nightcore")
+        || lower.contains("sped up")
+        || lower.contains("slowed")
+    {
+        score -= 15.0;
     }
     if lower.contains("cover") || lower.contains("live") || lower.contains("remix") {
         score -= 20.0;
@@ -726,7 +799,7 @@ mod tests {
         assert_eq!(tracks[0].track, Some(3));
         assert_eq!(
             tracks[0].artwork.as_deref(),
-            Some("https://image/600x600bb.jpg")
+            Some("https://image/1400x1400bb.jpg")
         );
     }
 

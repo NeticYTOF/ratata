@@ -1,3 +1,4 @@
+
 use super::yt_cipher;
 use crate::config::Config;
 use crate::error::RatataError;
@@ -10,6 +11,23 @@ use serde_json::{Value, json};
 use url::Url;
 
 const DEFAULT_KEY: &str = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
+const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const MEDIA_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36";
+
+/// googlevideo refuses plain and parallel transfers; a single bounded-range
+/// GET with plain browser headers is the reliable pattern (yt-dlp does this).
+fn media_headers() -> Vec<(String, String)> {
+    vec![
+        ("user-agent".into(), MEDIA_UA.into()),
+        (
+            "accept".into(),
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".into(),
+        ),
+        ("accept-language".into(), "en-us,en;q=0.5".into()),
+        ("sec-fetch-mode".into(), "navigate".into()),
+        ("accept-encoding".into(), "identity".into()),
+    ]
+}
 
 pub async fn extract(url: &Url, client: &Client, _config: &Config) -> Result<Media> {
     let id = video_id(url)?;
@@ -19,11 +37,14 @@ pub async fn extract(url: &Url, client: &Client, _config: &Config) -> Result<Med
         .unwrap_or_default();
     let api_key =
         capture(&page, r#""INNERTUBE_API_KEY":"([^"]+)""#).unwrap_or_else(|| DEFAULT_KEY.into());
+    // The watch page sets the visitor identity the player endpoint trusts.
+    let visitor_data = capture(&page, r#""VISITOR_DATA":"([^"]+)""#);
     let client_version = capture(&page, r#""INNERTUBE_CLIENT_VERSION":"([^"]+)""#)
         .unwrap_or_else(|| "2.20250101.00.00".into());
 
     let clients = [
-        ("ANDROID", "19.09.37", Some(30), "Android"),
+        ("VISIONOS", "1.02", None, "VisionOS"),
+        ("ANDROID", "20.10.38", Some(35), "Android"),
         ("IOS", "20.10.4", None, "iOS"),
         ("TVHTML5", "7.20250101.18.00", None, "TV"),
         ("WEB", client_version.as_str(), None, "Web"),
@@ -47,7 +68,23 @@ pub async fn extract(url: &Url, client: &Client, _config: &Config) -> Result<Med
         if let Some(sdk) = sdk {
             client_info["androidSdkVersion"] = json!(sdk);
             client_info["osName"] = json!("Android");
-            client_info["osVersion"] = json!("11");
+            client_info["osVersion"] = json!("15");
+        }
+        let mut post_headers = browser_headers("https://www.youtube.com/");
+        if name == "VISIONOS" {
+            client_info["deviceMake"] = json!("Apple");
+            client_info["deviceModel"] = json!("RealityDevice17,1");
+            client_info["userAgent"] = json!(VISIONOS_UA);
+            client_info["osName"] = json!("visionOS");
+            client_info["osVersion"] = json!("26.5.23O471");
+            client_info["timeZone"] = json!("UTC");
+            if let Some(data) = &visitor_data {
+                client_info["visitorData"] = json!(data);
+            }
+            post_headers = vec![
+                ("user-agent".into(), VISIONOS_UA.into()),
+                ("content-type".into(), "application/json".into()),
+            ];
         }
         let body = json!({
             "context": { "client": client_info },
@@ -60,12 +97,7 @@ pub async fn extract(url: &Url, client: &Client, _config: &Config) -> Result<Med
         });
         let endpoint =
             format!("https://www.youtube.com/youtubei/v1/player?key={api_key}&prettyPrint=false");
-        let response = match post_json(
-            client,
-            &endpoint,
-            &body,
-            &browser_headers("https://www.youtube.com/"),
-        )
+        let response = match post_json(client, &endpoint, &body, &post_headers)
         .await
         {
             Ok(response) => response,
@@ -83,6 +115,9 @@ pub async fn extract(url: &Url, client: &Client, _config: &Config) -> Result<Med
         if let Ok(media) = parse_player(&id, &response, label) {
             let mut media = media;
             media.source_url = url.to_string();
+            for format in &mut media.formats {
+                format.headers = media_headers();
+            }
             let js_url = yt_cipher::player_js_url(&page).or_else(|| {
                 capture(&page, r#""playerJsUrl":"[^"]*?/s/player/([^/]+)/"#)
                     .map(|hash| format!("https://www.youtube.com/s/player/{hash}/player_ias.vflset/en_US/base.js"))

@@ -191,51 +191,70 @@ impl DownloadManager {
         if let Some(temp) = &job.temp {
             fetch_job.destination = temp.clone();
         }
-        let fetch = self.fetch_job(&fetch_job, &tracker);
-        tokio::pin!(fetch);
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        let mut last_bytes = 0u64;
-        let mut stalled = 0u32;
-        let result = loop {
-            tokio::select! {
-                result = &mut fetch => break result,
-                _ = tick.tick() => {
-                    let now_bytes = tracker.downloaded();
-                    if now_bytes > last_bytes {
-                        last_bytes = now_bytes;
-                        stalled = 0;
-                    } else {
-                        stalled += 1;
-                        if stalled >= 20 {
-                            let detail = format!(
-                                "no download progress for 20 seconds at {}",
-                                job.format.url
-                            );
-                            break Err(anyhow::anyhow!("{}", crate::error::sanitize_error(&detail)));
+        let mut result;
+        if job.mp3.is_some() && job.format.url.contains(".m3u8") {
+            // HLS playlists stall the direct downloader; hand the playlist to ffmpeg.
+            result = match crate::media::audio::ffmpeg_or_error(self.config.ffmpeg.as_deref()) {
+                Ok(ffmpeg) => {
+                    let output = fetch_job.destination.with_extension("mp3");
+                    crate::media::audio::convert_url_to_mp3(
+                        &self.client,
+                        &job.format.url,
+                        &output,
+                        job.mp3.as_ref().expect("mp3 meta checked"),
+                        &ffmpeg,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+        } else {
+            let fetch = self.fetch_job(&fetch_job, &tracker);
+            tokio::pin!(fetch);
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let mut last_bytes = 0u64;
+            let mut stalled = 0u32;
+            let mut inner = loop {
+                tokio::select! {
+                    result = &mut fetch => break result,
+                    _ = tick.tick() => {
+                        let now_bytes = tracker.downloaded();
+                        if now_bytes > last_bytes {
+                            last_bytes = now_bytes;
+                            stalled = 0;
+                        } else {
+                            stalled += 1;
+                            if stalled >= 20 {
+                                let detail = format!(
+                                    "no download progress for 20 seconds at {}",
+                                    job.format.url
+                                );
+                                break Err(anyhow::anyhow!("{}", crate::error::sanitize_error(&detail)));
+                            }
                         }
                     }
                 }
-            }
-        };
-        let mut result = result;
-        if let (Ok(path), Some(meta)) = (&result, &job.mp3) {
-            match crate::media::audio::ffmpeg_or_error(self.config.ffmpeg.as_deref()) {
-                Ok(ffmpeg) => {
-                    result = match crate::media::audio::convert_to_mp3(
-                        &self.client,
-                        path,
-                        meta,
-                        &ffmpeg,
-                        !job.keep_source,
-                    )
-                    .await
-                    {
-                        Ok(output) => Ok(output),
-                        Err(error) => Err(error),
-                    };
+            };
+            if let (Ok(path), Some(meta)) = (&inner, &job.mp3) {
+                match crate::media::audio::ffmpeg_or_error(self.config.ffmpeg.as_deref()) {
+                    Ok(ffmpeg) => {
+                        inner = match crate::media::audio::convert_to_mp3(
+                            &self.client,
+                            path,
+                            meta,
+                            &ffmpeg,
+                            !job.keep_source,
+                        )
+                        .await
+                        {
+                            Ok(output) => Ok(output),
+                            Err(error) => Err(error),
+                        };
+                    }
+                    Err(error) => inner = Err(error),
                 }
-                Err(error) => result = Err(error),
             }
+            result = inner;
         }
         let _ = tokio::fs::remove_file(crate::config::state_path(&fetch_job.destination)).await;
         let _ = tokio::fs::remove_file(direct::single_part_path(&fetch_job.destination)).await;
