@@ -567,9 +567,31 @@ pub fn parse_apple_lookup(json: &Value) -> Vec<TrackMetadata> {
         .unwrap_or_default()
 }
 
+fn has_version_tags(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "remix",
+        " edit",
+        " mix",
+        "cover",
+        "live",
+        "acoustic",
+        "sped up",
+        "slowed",
+        "nightcore",
+        "version",
+        "remaster",
+        "karaoke",
+        "instrumental",
+        "re-record",
+    ]
+    .iter()
+    .any(|tag| lower.contains(tag))
+}
+
 pub async fn search_track_by_name(query: &str, client: &Client) -> Result<TrackMetadata> {
     let url = format!(
-        "https://itunes.apple.com/search?term={}&media=music&entity=song&limit=10",
+        "https://itunes.apple.com/search?term={}&media=music&entity=song&limit=25",
         percent_encoding::utf8_percent_encode(query, percent_encoding::NON_ALPHANUMERIC)
     );
     let json: Value = get_json(client, &url, &browser_headers("https://music.apple.com/")).await?;
@@ -577,7 +599,56 @@ pub async fn search_track_by_name(query: &str, client: &Client) -> Result<TrackM
     if tracks.is_empty() {
         return Err(RatataError::Extraction(format!("no song found for \"{query}\"")).into());
     }
-    Ok(tracks.remove(0))
+    let query_norm = normalize(query);
+    let query_tagged = has_version_tags(query);
+    let is_exact = |track: &TrackMetadata| {
+        let title_norm = normalize(&track.title);
+        !title_norm.is_empty()
+            && (query_norm.contains(&title_norm) || title_norm.contains(&query_norm))
+    };
+    let exact_years: Vec<u32> = tracks
+        .iter()
+        .filter(|track| is_exact(track))
+        .filter_map(|track| track.year)
+        .collect();
+    let min_year = exact_years.iter().min().copied();
+    let max_year = exact_years.iter().max().copied();
+    let mut best: Option<(f64, usize)> = None;
+    for (index, track) in tracks.iter().enumerate() {
+        let title_norm = normalize(&track.title);
+        let mut score = 0.0f64;
+        let exact = is_exact(track);
+        if exact {
+            score += 100.0;
+        } else {
+            let overlap = title_norm
+                .split_whitespace()
+                .filter(|word| word.len() > 2 && query_norm.contains(*word))
+                .count();
+            score += overlap as f64 * 8.0;
+        }
+        let artist_norm = normalize(&track.artist);
+        if !artist_norm.is_empty() && query_norm.contains(&artist_norm) {
+            score += 30.0;
+        }
+        if exact
+            && !query_tagged
+            && let (Some(year), Some(lo), Some(hi)) = (track.year, min_year, max_year)
+            && hi > lo
+        {
+            // originals predate covers: among exact-title matches prefer the earliest release
+            score += 60.0 * (hi - year) as f64 / (hi - lo) as f64;
+        }
+        if !query_tagged && has_version_tags(&track.title) {
+            score -= 60.0;
+        }
+        score -= index as f64 * 0.5;
+        if best.is_none_or(|(current, _)| score > current) {
+            best = Some((score, index));
+        }
+    }
+    let pick = best.map(|(_, index)| index).unwrap_or(0);
+    Ok(tracks.remove(pick))
 }
 
 pub fn split_title_artist(title: &str, author: &str) -> (String, String) {
